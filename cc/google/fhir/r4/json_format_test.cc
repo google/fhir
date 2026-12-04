@@ -20,6 +20,7 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <thread>  // NOLINT(build/c++11)
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -28,10 +29,12 @@
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "absl/log/check.h"
+#include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/strings/substitute.h"
+#include "absl/time/time.h"
 #include "google/fhir/error_reporter.h"
 #include "google/fhir/json/fhir_json.h"
 #include "google/fhir/json/json_sax_handler.h"
@@ -805,6 +808,40 @@ TEST(JsonFormatR4Test, PrintAbsoluteReferenceSucceeds) {
     "display": "Amy Shaw"
   }
 })json");
+}
+
+TEST(JsonFormatR4Test, ConcurrentUnknownResourceTypeIsThreadSafe) {
+  // Runs without pre-warming so concurrent threads exercise both cold-start
+  // population (when run first in a shard) and the ReaderMutexLock fast path
+  // across mixed valid and unknown resourceType requests.
+  constexpr int kNumThreads = 8;
+  constexpr int kIterationsPerThread = 200;
+  std::vector<std::thread> threads;
+  threads.reserve(kNumThreads);
+  for (int t = 0; t < kNumThreads; ++t) {
+    threads.emplace_back([t]() {
+      for (int i = 0; i < kIterationsPerThread; ++i) {
+        ContainedResource resource;
+        if (i % 2 == 0) {
+          absl::Status status = MergeJsonFhirStringIntoProto(
+              R"json({"resourceType": "Patient"})json", &resource,
+              absl::UTCTimeZone(), /*validate=*/false);
+          EXPECT_TRUE(status.ok()) << status;
+          EXPECT_TRUE(resource.has_patient());
+        } else {
+          std::string json =
+              absl::StrCat(R"json({"resourceType": "UnknownType_)json", t, "_",
+                           i, R"json("})json");
+          absl::Status status = MergeJsonFhirStringIntoProto(
+              json, &resource, absl::UTCTimeZone(), /*validate=*/false);
+          EXPECT_TRUE(absl::IsInvalidArgument(status)) << status;
+        }
+      }
+    });
+  }
+  for (auto& thread : threads) {
+    thread.join();
+  }
 }
 
 }  // namespace

@@ -155,7 +155,8 @@ typedef std::unordered_map<std::string, const FieldDescriptor*> FieldMap;
 
 // Builds a map from ContainedResource field type to FieldDescriptor for that
 // field.
-std::unique_ptr<FieldMap> BuildResourceTypeMap(const Descriptor* descriptor) {
+std::unique_ptr<const FieldMap> BuildResourceTypeMap(
+    const Descriptor* descriptor) {
   auto map = std::make_unique<FieldMap>();
   for (int i = 0; i < descriptor->field_count(); i++) {
     const FieldDescriptor* field = descriptor->field(i);
@@ -168,37 +169,42 @@ absl::StatusOr<const FieldDescriptor*> GetContainedResourceField(
     const Descriptor* contained_resource_desc,
     const std::string& resource_type) {
   static absl::Mutex field_table_mutex(absl::kConstInit);
-  static std::unordered_map<std::string, std::unique_ptr<FieldMap>>*
+  static std::unordered_map<std::string, std::unique_ptr<const FieldMap>>*
       field_table =
-          new std::unordered_map<std::string, std::unique_ptr<FieldMap>>
+          new std::unordered_map<std::string, std::unique_ptr<const FieldMap>>
               ABSL_GUARDED_BY(field_table_mutex);
 
   const std::string contained_resource_name(
       contained_resource_desc->full_name());
+  auto lookup_field =
+      [&](const FieldMap& field_map) -> absl::StatusOr<const FieldDescriptor*> {
+    auto field_iter = field_map.find(resource_type);
+    if (field_iter == field_map.end() || !field_iter->second) {
+      return InvalidArgumentError(absl::StrCat("No field on ",
+                                               contained_resource_name,
+                                               " with type ", resource_type));
+    }
+    return field_iter->second;
+  };
+
   {
     absl::ReaderMutexLock reader_lock(field_table_mutex);
     auto field_table_iter = field_table->find(contained_resource_name);
     if (field_table_iter != field_table->end()) {
-      const FieldDescriptor* field = (*field_table_iter->second)[resource_type];
-      if (!field) {
-        return InvalidArgumentError(absl::StrCat("No field on ",
-                                                 contained_resource_name,
-                                                 " with type ", resource_type));
-      }
-      return field;
+      return lookup_field(*field_table_iter->second);
     }
   }
 
   absl::MutexLock lock(field_table_mutex);
-  auto field_map = BuildResourceTypeMap(contained_resource_desc);
-  const FieldDescriptor* field = (*field_map)[resource_type];
-  (*field_table)[contained_resource_name] = std::move(field_map);
-
-  if (!field) {
-    return InvalidArgumentError(absl::StrCat(
-        "No field on ", contained_resource_name, " with type ", resource_type));
+  auto field_table_iter = field_table->find(contained_resource_name);
+  if (field_table_iter == field_table->end()) {
+    field_table_iter =
+        field_table
+            ->emplace(contained_resource_name,
+                      BuildResourceTypeMap(contained_resource_desc))
+            .first;
   }
-  return field;
+  return lookup_field(*field_table_iter->second);
 }
 
 class Parser {
